@@ -25,8 +25,10 @@ for n in p.names:
         for c in sys.argv[2]:
             if ord(c) not in m.map:
                 continue
-            box = tuple(round(v) for v in m.boxes[m.map[ord(c)]])
+            k = 1 if im.width < m.width * 1.5 else round(im.width / m.width)  # texels per pixel
+            box = tuple(round(v * k) for v in m.boxes[m.map[ord(c)]])
             g = im.crop(box)
+            g = g.resize((max(1, g.width // k), g.height // k), Image.LANCZOS)
             sheet.paste(g, (x, y), g)
             x += g.width
         y += m.line + 8

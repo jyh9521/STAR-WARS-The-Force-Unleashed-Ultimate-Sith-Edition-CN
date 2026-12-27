@@ -1,0 +1,11 @@
+{
+  "movie": "Scum/runtime/fmvSubtitles/FMV-CineBlock_01-WMV9_HD_STEREO.subtitle.xml",
+  "table": "Scum/Assets/UI/GlobalText.utf16",
+  "lines": [
+    ["SUBTITLE_FRACTURE_PETER1", 1.0, 4.9, "很久以前，在一个遥远的银河系……"],
+    ["SUBTITLE_FRACTURE_JIM1", 14.5, 21.0, "原力释放"],
+    ["SUBTITLE_FRACTURE_PETER2_1", 51.0, 60.0, "银河系濒临彻底的黑暗。邪恶的银河帝国推翻了旧共和国，无数世界笼罩在恐惧之中。"],
+    ["SUBTITLE_FRACTURE_PETER2_2", 60.5, 69.5, "绝地武士几乎被消灭殆尽，只有少数人逃脱帝国军的追捕，隐匿于银河系各处。"],
+    ["SUBTITLE_FRACTURE_DENNY1", 70.0, 80.0, "皇帝的间谍在伍基人的母星卡西克星上发现了一名孤身的绝地武士。西斯领主达斯·维达奉命前去将他消灭……"]
+  ]
+}

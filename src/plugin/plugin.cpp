@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdarg>
+#include <cmath>
 #include <cstring>
 #include <algorithm>
 #include <map>
@@ -93,7 +94,7 @@ struct File {
 // ----------------------------------------------------------- localized data
 struct Glyph { uint16_t code, x, y, w, h; };
 struct Font {
-    uint32_t tw, th, sw, sh, off, size;
+    uint32_t scale, tw, th, sw, sh, off, size; // sw, sh: original atlas; the rest in texels, scale per pixel
     std::vector<Glyph> glyphs;
 };
 struct Data {
@@ -102,6 +103,7 @@ struct Data {
     std::map<std::string, std::unordered_map<std::string, std::wstring>> tables;
     std::vector<Font> fonts;
     std::map<std::string, size_t> metrics, atlases;
+    std::map<std::string, Bytes> files; // replaced as a whole
 };
 
 static std::string Lower(std::string s) {
@@ -114,7 +116,7 @@ static std::unique_ptr<Data> LoadData() {
     std::string p = std::string(g_dir) + "SWTFU_CN\\SWTFU_CN.dat";
     Need(d->file.Open(p.c_str()), "SWTFU_CN.dat not found");
     Bytes h = d->file.Get(0, 16);
-    Need(!memcmp(h.data(), "SFCN", 4) && U32(&h[4]) == 1, "SWTFU_CN.dat has an unsupported format");
+    Need(!memcmp(h.data(), "SFCN", 4) && U32(&h[4]) == 2, "SWTFU_CN.dat has an unsupported format");
     uint32_t metaSize = U32(&h[8]);
     Bytes m = d->file.Get(16, metaSize);
     d->id = Hash(m.data(), m.size(), Hash(h.data(), h.size()));
@@ -140,14 +142,20 @@ static std::unique_ptr<Data> LoadData() {
         size_t idx = d->fonts.size();
         d->metrics[metric] = idx;
         for (uint32_t k = u32(); k--;) d->atlases[Lower(str())] = idx;
-        f.tw = u32(); f.th = u32(); f.sw = u32(); f.sh = u32();
+        f.scale = u32(); f.tw = u32(); f.th = u32(); f.sw = u32(); f.sh = u32();
         f.off = u32(); f.size = u32();
-        Need(f.size == f.tw * f.th && f.sw <= f.tw && f.sh <= f.th, "bad font record");
+        Need(f.scale >= 1 && f.scale <= 4 && f.size == f.tw * f.th && f.sw * f.scale <= f.tw && f.sh * f.scale <= f.th, "bad font record");
         for (uint32_t k = u32(); k--;) {
             Glyph g; g.code = u16(); g.x = u16(); g.y = u16(); g.w = u16(); g.h = u16();
             f.glyphs.push_back(g);
         }
         d->fonts.push_back(f);
+    }
+    for (uint32_t n = u32(); n--;) {
+        std::string name = Lower(str());
+        uint32_t len = u32(); need(len);
+        d->files[name] = Bytes(m.begin() + o, m.begin() + o + len);
+        o += len;
     }
     return d;
 }
@@ -217,9 +225,10 @@ static Bytes ComposeMetrics(const Bytes& src, const Font& f) {
     uint32_t uv2 = (0x44 + nmap2 * 2 + 3) & ~3u, ng2 = ng + (uint32_t)f.glyphs.size();
     Bytes out(uv2 + 32 * ng2);
     memcpy(&out[0], &src[0], 0x44 + nmap * 2);
-    PutF(&out[0x24], (float)f.tw); PutF(&out[0x28], (float)f.th);
+    // The game multiplies the corners by this size, so more texels per pixel do not make the text larger.
+    PutF(&out[0x24], (float)f.tw / f.scale); PutF(&out[0x28], (float)f.th / f.scale);
     Put32(&out[0x34], nmap2); Put32(&out[0x3C], ng2); Put32(&out[0x40], uv2 - 0x10);
-    float kx = (float)f.sw / f.tw, ky = (float)f.sh / f.th;
+    float kx = (float)f.sw * f.scale / f.tw, ky = (float)f.sh * f.scale / f.th;
     for (uint32_t i = 0; i < ng * 4; ++i) {
         PutF(&out[uv2 + i * 8], F32(&src[uvOff + i * 8]) * kx);
         PutF(&out[uv2 + i * 8 + 4], F32(&src[uvOff + i * 8 + 4]) * ky);
@@ -273,6 +282,63 @@ static void EncodeBlock(const uint8_t* src, size_t pitch, uint8_t* out) {
     Put16(out + 8, (uint16_t)c0); Put16(out + 10, (uint16_t)c1); Put32(out + 12, ci);
 }
 
+// The original glyphs as BGRA, whatever the format of the texture.
+static Bytes DecodeAtlas(const uint8_t* s, uint32_t w, uint32_t h, bool dxt, uint32_t cw, uint32_t ch) {
+    Bytes o((size_t)cw * ch * 4);
+    if (!dxt) {
+        for (uint32_t y = 0; y < ch; ++y) memcpy(&o[(size_t)y * cw * 4], s + (size_t)y * w * 4, cw * 4);
+        return o;
+    }
+    for (uint32_t y = 0; y < ch; ++y) for (uint32_t x = 0; x < cw; ++x) {
+        const uint8_t* b = s + ((size_t)(y / 4) * ((w + 3) / 4) + x / 4) * 16;
+        uint32_t i = (y & 3) * 4 + (x & 3);
+        uint64_t bits = 0; memcpy(&bits, b + 2, 6);
+        int k = (int)(bits >> (3 * i)) & 7, a0 = b[0], a1 = b[1];
+        int al = k == 0 ? a0 : k == 1 ? a1 : a0 > a1 ? ((8 - k) * a0 + (k - 1) * a1) / 7
+               : k == 6 ? 0 : k == 7 ? 255 : ((6 - k) * a0 + (k - 1) * a1) / 5;
+        int c0 = U16(b + 8), c1 = U16(b + 10), j = (U32(b + 12) >> (2 * i)) & 3;
+        auto part = [&](int c, int n) { int v = n == 0 ? c & 31 : n == 1 ? (c >> 5) & 63 : c >> 11; return n == 1 ? v << 2 | v >> 4 : v << 3 | v >> 2; };
+        uint8_t* p = &o[((size_t)y * cw + x) * 4];
+        for (int n = 0; n < 3; ++n) {
+            int u = part(c0, n), v = part(c1, n);
+            p[n] = (uint8_t)(j == 0 ? u : j == 1 ? v : j == 2 ? (2 * u + v) / 3 : (u + 2 * v) / 3);
+        }
+        p[3] = (uint8_t)al;
+    }
+    return o;
+}
+
+// Bicubic enlargement with colours weighted by alpha, so transparent texels do not darken the edges.
+static Bytes Enlarge(const Bytes& s, uint32_t w, uint32_t h, uint32_t k) {
+    std::vector<float> wt(k * 4);
+    for (uint32_t i = 0; i < k; ++i) for (int t = 0; t < 4; ++t) {
+        float f = (i + .5f) / k - .5f, fr = f - floorf(f), d = fabsf(fr - (t - 1));
+        wt[i * 4 + t] = d <= 1 ? 1.5f * d * d * d - 2.5f * d * d + 1 : d < 2 ? -.5f * d * d * d + 2.5f * d * d - 4 * d + 2 : 0;
+    }
+    auto base = [&](uint32_t v) { return (int)(v / k) + ((v % k + .5f) / k < .5f ? -1 : 0); };
+    std::vector<float> m((size_t)w * k * h * 4);
+    for (uint32_t y = 0; y < h; ++y) for (uint32_t x = 0; x < w * k; ++x) for (int t = 0; t < 4; ++t) {
+        int sx = std::min<int>(std::max(base(x) + t - 1, 0), w - 1);
+        const uint8_t* p = &s[((size_t)y * w + sx) * 4]; float f = wt[x % k * 4 + t], a = p[3] * f;
+        float* q = &m[((size_t)y * w * k + x) * 4];
+        for (int n = 0; n < 3; ++n) q[n] += p[n] * a;
+        q[3] += a;
+    }
+    Bytes o((size_t)w * k * h * k * 4);
+    for (uint32_t y = 0; y < h * k; ++y) for (uint32_t x = 0; x < w * k; ++x) {
+        float v[4] = {};
+        for (int t = 0; t < 4; ++t) {
+            int sy = std::min<int>(std::max(base(y) + t - 1, 0), h - 1);
+            const float* q = &m[((size_t)sy * w * k + x) * 4]; float f = wt[y % k * 4 + t];
+            for (int n = 0; n < 4; ++n) v[n] += q[n] * f;
+        }
+        uint8_t* p = &o[((size_t)y * w * k + x) * 4];
+        for (int n = 0; n < 3; ++n) p[n] = (uint8_t)std::min(std::max(v[3] > .5f ? v[n] / v[3] : 0, 0.f), 255.f);
+        p[3] = (uint8_t)std::min(std::max(v[3] + .5f, 0.f), 255.f);
+    }
+    return o;
+}
+
 // Font atlas: the original texture stays in the top-left corner, new glyphs surround it.
 static Bytes ComposeAtlas(const Bytes& src, const Font& f, File& dat) {
     Need(src.size() > 128 && !memcmp(&src[0], "DDS ", 4), "font atlas is not DDS");
@@ -281,15 +347,20 @@ static Bytes ComposeAtlas(const Bytes& src, const Font& f, File& dat) {
     Bytes px = dat.Get(f.off, f.size), out(128 + f.size);
     memcpy(&out[0], &src[0], 128);
     memcpy(&out[128], px.data(), px.size());
-    if (!memcmp(&src[84], "DXT5", 4)) {
+    bool dxt = !memcmp(&src[84], "DXT5", 4);
+    if (dxt && f.scale == 1) {
         uint32_t sp = (w + 3) / 4 * 16;
         Need(src.size() >= 128 + sp * ((h + 3) / 4), "short font atlas");
         for (uint32_t y = 0; y < f.sh / 4; ++y) memcpy(&out[128 + y * dp], &src[128 + y * sp], f.sw / 4 * 16);
     } else {
-        Need(U32(&src[88]) == 32 && U32(&src[92]) == 0xFF0000 && src.size() >= 128 + w * h * 4, "unsupported font atlas format");
-        for (uint32_t y = 0; y < f.sh / 4; ++y)
-            for (uint32_t x = 0; x < f.sw / 4; ++x)
-                EncodeBlock(&src[128 + ((size_t)y * 4 * w + x * 4) * 4], (size_t)w * 4, &out[128 + y * dp + x * 16]);
+        Need(dxt ? src.size() >= 128 + (w + 3) / 4 * 16 * ((h + 3) / 4)
+                 : U32(&src[88]) == 32 && U32(&src[92]) == 0xFF0000 && src.size() >= 128 + w * h * 4, "unsupported font atlas format");
+        Bytes big = DecodeAtlas(&src[128], w, h, dxt, f.sw, f.sh);
+        if (f.scale > 1) big = Enlarge(big, f.sw, f.sh, f.scale);
+        uint32_t bw = f.sw * f.scale, bh = f.sh * f.scale;
+        for (uint32_t y = 0; y < bh / 4; ++y)
+            for (uint32_t x = 0; x < bw / 4; ++x)
+                EncodeBlock(&big[((size_t)y * 4 * bw + x * 4) * 4], (size_t)bw * 4, &out[128 + y * dp + x * 16]);
         // Same header fields as the DXT5 atlases in the game.
         memset(&out[76], 0, 32);
         Put32(&out[76], 32); Put32(&out[80], 4); memcpy(&out[84], "DXT5", 4);
@@ -419,7 +490,8 @@ static std::shared_ptr<Pack> BuildPack(const char* path) {
         std::string nm = Lower(names[i]);
         auto t = g_data->tables.find(nm);
         auto m = g_data->metrics.find(nm), a = g_data->atlases.find(nm);
-        if (t == g_data->tables.end() && m == g_data->metrics.end() && a == g_data->atlases.end()) {
+        auto w = g_data->files.find(nm);
+        if (t == g_data->tables.end() && m == g_data->metrics.end() && a == g_data->atlases.end() && w == g_data->files.end()) {
             // Atlases of other languages are unused while the game runs in English; their space holds the new data.
             if (EndsWith(nm, ".dds") && size[i] > 4096 && (nm.find("/fonts/ru/") != std::string::npos ||
                 nm.find("/fonts/pl/") != std::string::npos || nm.find("/pcdx/ru_") != std::string::npos ||
@@ -437,7 +509,8 @@ static std::shared_ptr<Pack> BuildPack(const char* path) {
                 uint32_t hits = 0;
                 out = ComposeTable(src, t->second, &hits);
                 Log("%s: %u of %u strings applied", names[i].c_str(), hits, (unsigned)t->second.size());
-            } else if (m != g_data->metrics.end()) out = ComposeMetrics(src, g_data->fonts[m->second]);
+            } else if (w != g_data->files.end()) out = w->second;
+            else if (m != g_data->metrics.end()) out = ComposeMetrics(src, g_data->fonts[m->second]);
             else out = ComposeAtlas(src, g_data->fonts[a->second], g_data->file);
             s = Composed(key, &out);
         }
@@ -682,7 +755,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
             a = PatchImports(GetModuleHandleA(nullptr));
             b = PatchImports(GetModuleHandleA("ScumLibLEC_Retail.dll"));
         }
-        Log("SWTFU_CN 3 loaded; hooks: kernel32 %d, game %d, ScumLib %d", n, a, b);
+        Log("SWTFU_CN 4 loaded; hooks: kernel32 %d, game %d, ScumLib %d", n, a, b);
     } else if (why == DLL_PROCESS_DETACH) {
         for (auto& s : g_slots) if (s.at) SetSlot(s.at, s.old);
     }

@@ -15,13 +15,12 @@ ap = argparse.ArgumentParser(description=__doc__)
 ap.add_argument('original')
 ap.add_argument('virtual')
 ap.add_argument('--locale', type=Path, nargs='*', default=[])
+ap.add_argument('--intro', type=Path, default=Path(__file__).resolve().parents[1] / 'locales' / 'zh-CN' / 'intro.json')
 a = ap.parse_args()
 o, v = tfu.Pack(a.original), tfu.Pack(a.virtual)
 assert len(o.data) == len(v.data) and o.names == v.names, 'size or names differ'
-tr = {}
-for f in (f for d in a.locale for f in d.glob('*.json')):
-    for t, s in json.loads(f.read_text('utf-8')).items():
-        tr.setdefault(t, {}).update(s)
+tr = {t: {k: tfu.breakable(s) for k, s in d.items()} for t, d in tfu.load_strings(a.locale, a.intro).items()}
+intro = json.loads(a.intro.read_text('utf-8'))
 same = changed = 0
 at = 0
 for i, n in enumerate(o.names):
@@ -44,13 +43,16 @@ for i, n in enumerate(o.names):
     elif low.endswith('.a2f'):
         p, q = tfu.FontMetrics(x), tfu.FontMetrics(y)
         assert (p.em, p.line) == (q.em, q.line)
+        assert q.boxes[q.map[32]][2] - q.boxes[q.map[32]][0] < 1.01 and 0x2002 in q.map, n
         for c, g in p.map.items():
             if q.map[c] == g:
                 assert all(abs(s - t) < .01 for s, t in zip(p.boxes[g], q.boxes[g])), (n, c)
         for c, g in q.map.items():
             b = q.boxes[g]
             assert 0 <= b[0] < b[2] <= q.width and 0 <= b[1] < b[3] <= q.height, (n, c)
-            assert c < 0x100 or c not in p.map or q.map[c] >= p.count or q.map[c] == p.map[c]
+            assert c < 0x100 or c == 0x2002 or c not in p.map or q.map[c] >= p.count or q.map[c] == p.map[c]
+    elif low.endswith('.subtitle.xml'):
+        assert n == intro['movie'] and y == tfu.merge_subtitles(x, intro['lines']), n
     else:
         im = Image.open(io.BytesIO(y))
         im.load()

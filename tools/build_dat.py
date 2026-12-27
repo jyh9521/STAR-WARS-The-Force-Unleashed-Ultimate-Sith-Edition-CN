@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import re
 import struct
 import zlib
 from pathlib import Path
@@ -13,7 +14,9 @@ import tfu
 
 ROOT = Path(__file__).resolve().parents[1]
 SCUM, SHARED, PCDX = 'Scum/Assets/Anark/fonts/', 'Shared/Assets/Anark/fonts/', 'Shared/Assets/Anark/fonts/PCDX/'
-# path, weight, style: plain, outline (dark edge) or metal (vertical gradient taken from the Latin glyphs)
+# Heading fonts carry this many texels per pixel in each direction.
+SCALE = {'Korataki18': 2, 'Korataki28': 2}
+# path, weight, style: plain, outline (dark edge) or metal (dark edge and a smooth light-to-grey gradient)
 FONTS = [
     (SCUM + 'Eurostile_LT_Std12', 450, 'plain'), (SCUM + 'Eurostile_LT_Std16', 450, 'plain'),
     (SCUM + 'Eurostile_LT_Std19', 550, 'outline'), (SCUM + 'Eurostile_LT_Std_Bold10', 600, 'plain'),
@@ -21,12 +24,13 @@ FONTS = [
     (SCUM + 'Eurostile_LT_Std_Ext_Two14', 400, 'plain'), (SCUM + 'Eurostile_LT_Std_Ext_Two16', 400, 'plain'),
     (SCUM + 'Eurostile_LT_Std_Ext_Two18', 400, 'plain'), (SCUM + 'Eurostile_LT_Std_Ext_Two_Bold18', 750, 'plain'),
     (SCUM + 'Eurostile_LT_Std_Ext_Two_Bold19', 700, 'outline'), (SCUM + 'Eurostile_LT_Std_Ext_Two_Bold28', 750, 'plain'),
-    (SCUM + 'Korataki18', 700, 'metal'), (SCUM + 'Korataki28', 700, 'metal'),
+    (SCUM + 'Korataki18', 750, 'metal'), (SCUM + 'Korataki28', 750, 'metal'),
     (SCUM + 'Tahoma16', 400, 'plain'), (SCUM + 'Tahoma22', 400, 'plain'), (SHARED + 'Tahoma14', 400, 'plain'),
     (PCDX + 'Eurostile_LT_Std14', 550, 'plain'), (PCDX + 'Eurostile_LT_Std_Bold16', 650, 'outline'),
 ]
 # The two largest font families only draw headings, so they carry the characters of short strings only.
 HEADING = 24
+SPOKEN = re.compile(r'SUBTITLE_|[A-Z]{5,9}\d')  # ids of dialogue lines
 HEADING_FONTS = ('Korataki18', 'Korataki28', 'Eurostile_LT_Std_Ext_Two_Bold28')
 # Punctuation that Latin fonts may contain in a narrow form; Chinese text needs the full-width form.
 WIDE = set('“”‘’…—·')
@@ -44,21 +48,16 @@ def analyse(img, m):
     lum = c[..., :3].sum(2)
     solid = c[..., 3] > 200
     face = c[solid & (lum >= np.percentile(lum[solid], 70))][:, :3].mean(0)
-    grad = np.zeros((c.shape[0], 3), np.float32)
-    last = face
-    for y in range(c.shape[0]):
-        s = c[y][c[y, :, 3] > 200][:, :3]
-        if len(s):  # brighter half of the row, so the bevel does not darken thin strokes
-            v = s.sum(1)
-            last = s[v >= np.median(v)].mean(0)
-        grad[y] = last
-    grad[:rows[0]] = grad[rows[0]]
-    return rows[0], rows[-1] + 1, face, grad
+    return rows[0], rows[-1] + 1, face
 
 
-def render(ch, font, size, line, centre, style, face, grad):
+def cell_margin(style):
+    return {'outline': 2, 'metal': 3}.get(style, 1)
+
+
+def render(ch, font, size, line, centre, style, face):
     """One RGBA cell. All ideographs share a baseline, so strokes line up along a row of text."""
-    w = size + (2 if style == 'outline' else 1)
+    w = size + cell_margin(style)
     # 0.88 em ascent / 0.12 em descent is the ideographic box of the source font.
     base = min(centre + 0.38 * size, line - 0.12 * size - 0.5)
     base = max(base, 0.88 * size - 0.5)
@@ -66,15 +65,18 @@ def render(ch, font, size, line, centre, style, face, grad):
     ImageDraw.Draw(im).text(((w - size) / 2, round(base)), ch, font=font, fill=255, anchor='ls')
     a = np.asarray(im, np.float32) / 255
     out = np.zeros((line, w, 4), np.float32)
-    if style == 'outline':
+    if style in ('outline', 'metal'):
         p = np.pad(a, 1)
         edge = np.max([p[1 + dy:1 + dy + line, 1 + dx:1 + dx + w] * (1 if dx * dy == 0 else .7)
                        for dy in (-1, 0, 1) for dx in (-1, 0, 1)], axis=0)
         alpha = np.maximum(a, edge * .9)
+        if style == 'metal':
+            t = np.clip((np.arange(line) - (centre - size * .42)) / (size * .84), 0, 1)[:, None, None]
+            face = np.array([240, 243, 247], np.float32) * (1 - t) + np.array([146, 153, 162], np.float32) * t
         out[..., :3] = face * (a / np.maximum(alpha, 1e-3))[..., None]
     else:
         alpha = a
-        out[..., :3] = grad[:, None, :] if style == 'metal' else face
+        out[..., :3] = face
     out[..., 3] = alpha * 255
     return np.clip(out + .5, 0, 255).astype(np.uint8)
 
@@ -128,7 +130,7 @@ def dxt5(img):
 def layout(count, cw, ch, sw, sh):
     """Smallest atlas (dimensions multiple of 4) that holds the Latin area plus `count` cells around it."""
     best = None
-    for tw in range(max(sw, 1024), 2049, 128):
+    for tw in range(max(sw, 1024), 4097 if ch > 48 else 2049, 128):
         pos, y = [], 1
         while len(pos) < count:
             x = sw + 1 if y < sh + 1 else 1
@@ -146,6 +148,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--locale', type=Path, nargs='+', help='folders with *.json strings; a missing folder is skipped',
                     default=[ROOT / 'locales' / 'zh-CN' / 'strings', ROOT / 'official'])
+    ap.add_argument('--intro', type=Path, default=ROOT / 'locales' / 'zh-CN' / 'intro.json')
     ap.add_argument('--font', type=Path, default=ROOT / 'build' / 'fonts' / 'NotoSansSC-VF.ttf')
     ap.add_argument('--out', type=Path, default=ROOT / 'build' / 'data' / 'SWTFU_CN.dat')
     ap.add_argument('--fill', type=int, default=0, help='add this many common characters (capacity test)')
@@ -154,19 +157,17 @@ def main():
     files = ROOT / 'work' / 'extracted' / 'files'
     known = json.loads((ROOT / 'work' / 'extracted' / 'strings.json').read_text('utf-8'))
 
-    tables = {}
-    for f in [f for d in a.locale for f in sorted(d.glob('*.json'))]:
-        for table, strings in json.loads(f.read_text('utf-8')).items():
-            unknown = set(strings) - set(known[table])
-            if unknown:
-                raise SystemExit(f'{f.name}: ids not in {table}: {sorted(unknown)[:5]}')
-            tables.setdefault(table, {}).update(strings)
+    tables = tfu.load_strings(a.locale, a.intro)
+    for table, strings in tables.items():
+        unknown = set(strings) - set(known[table])
+        if unknown:
+            raise SystemExit(f'ids not in {table}: {sorted(unknown)[:5]}')
     text = ''.join(s for t in tables.values() for s in t.values())
     chars = set(text) | WIDE
     # GB2312 level 1, only used to measure capacity.
     common = [bytes((h, l)).decode('gb2312') for h in range(0xB0, 0xD8) for l in range(0xA1, 0xFF)
               if (h, l) < (0xD7, 0xFA)]
-    short = {c for t in tables.values() for s in t.values() if len(s) <= HEADING for c in s}
+    short = {c for t in tables.values() for k, s in t.items() if len(s) <= HEADING and not SPOKEN.match(k) for c in s}
 
     def wanted(c, fill):
         return sorted(x for x in c | WIDE | set(common[:fill]) if ord(x) > 0xFF or x in WIDE)
@@ -186,7 +187,7 @@ def main():
         meta.extend(struct.pack('<I', len(strings)))
         for k, v in strings.items():
             put_str(k)
-            w = v.encode('utf-16-le')
+            w = tfu.breakable(v).encode('utf-16-le')
             meta.extend(struct.pack('<H', len(w) // 2) + w)
     meta.extend(struct.pack('<I', len(FONTS)))
     payload, fix = [], []
@@ -194,15 +195,17 @@ def main():
         use = headings if path.endswith(HEADING_FONTS) else chars
         m = tfu.FontMetrics((files / (path + '.a2f')).read_bytes())
         img = np.asarray(Image.open(files / (path + '.dds')).convert('RGBA'))
-        top, bottom, face, grad = analyse(img, m)
-        size = min(m.em, m.line - (3 if style == 'outline' else 1))
+        top, bottom, face = analyse(img, m)
+        scale = SCALE.get(Path(path).name, 1)
+        top, bottom, line = top * scale, bottom * scale, m.line * scale
+        size = min(m.em, m.line - (3 if style == 'outline' else 1)) * scale
         font = ImageFont.truetype(str(a.font), size)
         font.set_variation_by_axes([weight])
-        cw = size + (2 if style == 'outline' else 1)
-        tw, th, pos = layout(len(use), cw, m.line, m.width, m.height)
+        cw = size + cell_margin(style)
+        tw, th, pos = layout(len(use) + 1, cw, line, m.width * scale, m.height * scale)
         atlas = np.zeros((th, tw, 4), np.uint8)
         for c, (x, y) in zip(use, pos):
-            atlas[y:y + m.line, x:x + cw] = render(c, font, size, m.line, (top + bottom) / 2, style, face, grad)
+            atlas[y:y + line, x:x + cw] = render(c, font, size, line, (top + bottom) / 2, style, face)
         atlases = [path + '.dds']
         if path.startswith(PCDX):
             atlases.append(path + '_KBAndMouse.dds')
@@ -210,17 +213,31 @@ def main():
         meta.extend(struct.pack('<I', len(atlases)))
         for s in atlases:
             put_str(s)
-        meta.extend(struct.pack('<4I', tw, th, m.width, m.height))
+        meta.extend(struct.pack('<5I', scale, tw, th, m.width, m.height))
         fix.append(len(meta))
-        meta.extend(struct.pack('<3I', 0, tw * th, len(use)))
+        meta.extend(struct.pack('<3I', 0, tw * th, len(use) + 2))
+        # The last cell stays empty and serves both kinds of space.
+        space = m.boxes[m.map[32]]
+        for c, w in ((' ', scale), (tfu.VISIBLE, round(space[2] - space[0]) * scale)):
+            meta.extend(struct.pack('<5H', ord(c), *pos[-1], w, line))
         for c, (x, y) in zip(use, pos):
-            meta.extend(struct.pack('<5H', ord(c), x, y, cw, m.line))
+            meta.extend(struct.pack('<5H', ord(c), x, y, cw, line))
         payload.append(dxt5(atlas))
         if a.preview:
             a.preview.mkdir(parents=True, exist_ok=True)
-            atlas[:m.height, :m.width] = img[:m.height, :m.width]
+            atlas[:m.height * scale, :m.width * scale] = np.asarray(Image.fromarray(img).crop(
+                (0, 0, m.width, m.height)).resize((m.width * scale, m.height * scale), Image.BICUBIC))
             Image.fromarray(atlas).save(a.preview / (Path(path).name + '.png'))
-        print(f'{Path(path).name}: size {size}, cell {cw}x{m.line}, atlas {tw}x{th}, {len(use)} characters')
+        print(f'{Path(path).name}: size {size}, cell {cw}x{line}, atlas {tw}x{th}, {len(use)} characters')
+    # Whole files to replace: the opening movie gets subtitles for its text crawl.
+    extra = {}
+    if a.intro.exists():
+        intro = json.loads(a.intro.read_text('utf-8'))
+        extra[intro['movie']] = tfu.merge_subtitles((files / intro['movie']).read_bytes(), intro['lines'])
+    meta.extend(struct.pack('<I', len(extra)))
+    for name, data in extra.items():
+        put_str(name)
+        meta.extend(struct.pack('<I', len(data)) + data)
     at = 16 + len(meta)
     for o, p in zip(fix, payload):
         struct.pack_into('<I', meta, o, at)
@@ -230,7 +247,7 @@ def main():
         crc = zlib.crc32(p, crc)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     with open(a.out, 'wb') as f:
-        f.write(struct.pack('<4s3I', b'SFCN', 1, len(meta), crc) + meta)
+        f.write(struct.pack('<4s3I', b'SFCN', 2, len(meta), crc) + meta)
         for p in payload:
             f.write(p)
     print(f'{a.out}: {sum(map(len, tables.values()))} strings, {len(chars)} characters, {at} bytes')

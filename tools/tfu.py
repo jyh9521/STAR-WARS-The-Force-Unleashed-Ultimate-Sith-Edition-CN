@@ -1,6 +1,7 @@
 """Readers for the formats used by Star Wars: The Force Unleashed (PC)."""
 import csv
 import io
+import json
 import mmap
 import struct
 from pathlib import Path
@@ -60,6 +61,51 @@ class FontMetrics:
         for i in range(self.count):
             q = struct.unpack_from('<8f', data, 0x10 + uv + 32 * i)
             self.boxes.append((q[0] * self.width, q[1] * self.height, q[4] * self.width, q[5] * self.height))
+
+
+# The game breaks lines at U+0020 only. Chinese text therefore gets one wherever a line may end, and the
+# fonts draw it one pixel wide. A space that should be visible is VISIBLE, followed by such a break.
+VISIBLE = '\u2002'
+NOT_FIRST = set('，。、；：？！）》」』】”’…—·％,.:;?!)%')
+NOT_LAST = set('（《「『【“‘(')
+
+
+def breakable(text):
+    if len(text) <= 6 and ' ' not in text:
+        return text
+    out = []
+    for i, c in enumerate(text):
+        if c == ' ':
+            out.append(VISIBLE + ' ')
+            continue
+        p = text[i - 1] if i else '\n'
+        if p not in ' \n' and c != '\n' and not ('!' <= p <= '~' and '!' <= c <= '~') \
+                and c not in NOT_FIRST and p not in NOT_LAST:
+            out.append(' ')
+        out.append(c)
+    return ''.join(out)
+
+
+def load_strings(folders, intro=None):
+    """Merged translations {table: {id: text}} as they are written in the locale files."""
+    tables = {}
+    for f in [f for d in folders for f in sorted(Path(d).glob('*.json'))]:
+        for table, strings in json.loads(f.read_text('utf-8')).items():
+            tables.setdefault(table, {}).update(strings)
+    if intro and Path(intro).exists():
+        i = json.loads(Path(intro).read_text('utf-8'))
+        tables.setdefault(i['table'], {}).update({k: t for k, _, _, t in i['lines']})
+    return tables
+
+
+def merge_subtitles(data, lines):
+    """Add (id, start, end) entries in front of the ones in a *.subtitle.xml file."""
+    entry = ('\t\t<E>\r\n\t\t\t<sSubtitleId>{}</sSubtitleId>\r\n\t\t\t<fStart>{}</fStart>\r\n'
+             '\t\t\t<fEnd>{}</fEnd>\r\n\t\t</E>\r\n')
+    s = data.decode('ascii')
+    nl = '\r\n' if '\r\n' in s else '\n'
+    at = s.index('<subtitles>') + len('<subtitles>') + len(nl)
+    return (s[:at] + ''.join(entry.format(k, a, b) for k, a, b, _ in lines).replace('\r\n', nl) + s[at:]).encode('ascii')
 
 
 def game_dir(arg=None):
