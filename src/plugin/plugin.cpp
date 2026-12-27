@@ -305,7 +305,7 @@ struct Segment { uint32_t at, size, off; std::shared_ptr<File> file; std::shared
 struct Pack {
     std::shared_ptr<File> orig;
     std::vector<Segment> seg;
-    uint32_t size = 0, pos = 0;
+    uint32_t size = 0;
     bool Read(uint32_t off, uint8_t* dst, uint32_t n) {
         auto it = std::upper_bound(seg.begin(), seg.end(), off, [](uint32_t o, const Segment& s) { return o < s.at; });
         if (it != seg.begin()) --it;
@@ -534,15 +534,22 @@ static BOOL WINAPI h_ReadFile(HANDLE h, LPVOID buf, DWORD n, LPDWORD read, LPOVE
     std::shared_ptr<Pack> p = Find(h);
     if (!p) return o_ReadFile(h, buf, n, read, ov);
     DWORD got = 0;
-    uint32_t off = ov ? ov->Offset : p->pos;
-    bool ok = !(ov && ov->OffsetHigh) && Serve(*p, off, buf, n, &got);
+    // Without OVERLAPPED the position is the file pointer of the real handle: the C runtime moves it with
+    // SetFilePointer (fseek, ftell), and the virtual pack has the same size as the original.
+    LARGE_INTEGER at{};
+    if (ov) { at.LowPart = ov->Offset; at.HighPart = (LONG)ov->OffsetHigh; }
+    else if (!SetFilePointerEx(h, LARGE_INTEGER{}, &at, FILE_CURRENT)) return FALSE;
+    bool ok = at.HighPart == 0 && Serve(*p, at.LowPart, buf, n, &got);
     if (!ok) { SetLastError(ERROR_READ_FAULT); return FALSE; }
     if (read) *read = got;
     if (ov) {
         if (!got && n) { ov->Internal = 0xC0000011; ov->InternalHigh = 0; SetLastError(ERROR_HANDLE_EOF); return FALSE; }
         ov->Internal = 0; ov->InternalHigh = got;
         if (ov->hEvent) SetEvent((HANDLE)((ULONG_PTR)ov->hEvent & ~(ULONG_PTR)1));
-    } else p->pos = off + got;
+    } else {
+        at.QuadPart += got;
+        if (!SetFilePointerEx(h, at, nullptr, FILE_BEGIN)) return FALSE;
+    }
     SetLastError(ERROR_SUCCESS);
     return TRUE;
 }
@@ -675,7 +682,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
             a = PatchImports(GetModuleHandleA(nullptr));
             b = PatchImports(GetModuleHandleA("ScumLibLEC_Retail.dll"));
         }
-        Log("SWTFU_CN 2 loaded; hooks: kernel32 %d, game %d, ScumLib %d", n, a, b);
+        Log("SWTFU_CN 3 loaded; hooks: kernel32 %d, game %d, ScumLib %d", n, a, b);
     } else if (why == DLL_PROCESS_DETACH) {
         for (auto& s : g_slots) if (s.at) SetSlot(s.at, s.old);
     }

@@ -8,6 +8,14 @@
 
 `kernel32.dll` 里这四个函数都是 `jmp [地址]` 形式的转发，补丁替换的是这个地址，进程内所有经过 `kernel32.dll` 的调用都会经过补丁。最初只替换主程序和 `ScumLibLEC_Retail.dll` 的导入表，游戏实测时补丁已加载，却没有收到任何资源包的读取，画面仍是英文。离线把导入表改回原值可以得到同样的现象。如果系统的转发形式不同，补丁会退回替换导入表的方式。
 
+游戏读一个资源包用两条途径：文件头和目录由 `LECInFile` 经 C 运行库的 `fopen`、`fseek`、`fread` 读取，资源内容由 `CreateFileA` 和 `ReadFileEx` 读取。`fseek` 会直接移动系统文件指针，所以不带 `OVERLAPPED` 的读取以原文件句柄的文件指针为准，补丁不另记位置。早先的版本自己记位置，跳转后读到错误的目录，游戏启动时崩溃。
+
+`tests/host.cpp` 的 `game` 模式会加载游戏的 `ScumLibLEC_Retail.dll`，用 `LECInFile` 按游戏的顺序读目录，再与 `ReadFile` 的结果逐块比对，可以重现上述崩溃的原因：
+
+```
+host.exe game "<游戏目录>" "LevelPacks\gp_pc.lp"
+```
+
 没有使用 `dinput8.dll`，因为两个修复项目都带有自己的 `dinput8.dll`，而且加载规则不同：一个加载 `DK_*.dll`，另一个只加载 `SWTFUAdvancedConfigurator.asi`。
 
 ## 资源包
