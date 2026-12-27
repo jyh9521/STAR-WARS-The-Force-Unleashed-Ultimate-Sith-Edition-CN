@@ -1,0 +1,20 @@
+{
+  "Scum/Assets/UI/GlobalText.utf16": {
+    "MENU_FRONTEND_NEWGAME": "新游戏",
+    "MENU_FRONTEND_LOADGAME": "载入游戏",
+    "MENU_FRONTEND_CONTINUE": "继续",
+    "MENU_FRONTEND_CONTINUE_GAME": "继续游戏",
+    "MENU_FRONTEND_OPTIONS": "选项",
+    "MENU_FRONTEND_TRAININGROOM": "训练室",
+    "MENU_FRONTEND_DIFFICULTY_TITLE": "难度",
+    "MENU_FRONTEND_DIFFICULTY_APPRENTICE": "学徒",
+    "MENU_FRONTEND_DIFFICULTY_SITHWARRIOR": "西斯武士",
+    "MENU_FRONTEND_DIFFICULTY_SITHLORD": "西斯尊主",
+    "MENU_FRONTEND_DIFFICULTY_APPRENTICE_DESC": "【换行测试一：没有空格】节奏明快、刺激的动作体验，敌人相对较弱，只用基本的原力能力和光剑攻击就能将其击败，适合想要轻松了解故事的玩家，这一段文字特意写得很长以便观察自动换行",
+    "MENU_FRONTEND_DIFFICULTY_SITHWARRIOR_DESC": "【换行测试二：短语之间有空格】 富有挑战性的冒险， 需要运用一些战术思考， 并灵活使用各种原力能力， 才能战胜你的敌人， 这一段文字特意写得很长， 以便观察自动换行",
+    "LOADINGSCREEN_LOADING": "载入中"
+  },
+  "Scum/Assets/UI/GlobalTextWin_KBAndMouse.utf16": {
+    "MENU_FRONTEND_DIFFICULTY_SITHLORD_DESC": "【换行测试三：手动换行】\n第二行文字“引号”……\n第三行文字：０１２３ 0123 ABC"
+  }
+}

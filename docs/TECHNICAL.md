@@ -1,0 +1,63 @@
+# 技术说明
+
+针对 Steam 版，`SWTFU.exe` 的 SHA-256 为 `1c156705548fce9e33fa3423e75b5cbe36248319b96f4b4850bf2e8125692032`。
+
+## 加载方式
+
+`SWTFU.exe` 静态导入 `X3DAudio1_6.dll` 的两个函数。汉化的 `X3DAudio1_6.dll` 把它们转给系统目录里的原版，并替换主程序和 `ScumLibLEC_Retail.dll` 导入表中的 `CreateFileA`、`ReadFile`、`ReadFileEx`、`CloseHandle`。
+
+没有使用 `dinput8.dll`，因为两个修复项目都带有自己的 `dinput8.dll`，而且加载规则不同：一个加载 `DK_*.dll`，另一个只加载 `SWTFUAdvancedConfigurator.asi`。
+
+## 资源包
+
+`LevelPacks\*_pc.lp` 共 159 个，小端序，资源不压缩，按 16 字节对齐连续存放。
+
+| 偏移 | 内容 |
+|---|---|
+| 0x00 | `kaPA`，版本 5 |
+| 0x08 | 资源数量 n |
+| 0x18 | 名称表偏移，相对 0x50；第一个字符串是说明，之后是 n 个资源名 |
+| 0x20 | 索引表偏移，每项 16 字节：序号、数据偏移 |
+| 0x24 | 数据区起点 |
+
+资源表紧挨在索引表之前，每项 64 字节，+40 和 +44 是资源大小。
+
+文本表和字体在各个资源包里重复存放，内容完全相同。补丁为每个资源包建立一份虚拟内容，总大小与原文件一致：新增的字体数据占用俄语、波兰语字体和德法西意四种键鼠图标的空间，这些贴图换成 4×4 的占位图。合成结果缓存在 `SWTFU_CN\cache`，数据文件更新后自动重建。
+
+## 文本表
+
+UTF-16LE 带 BOM，制表符分隔，列为编号和 en、fr、de、it、es、ru、pl。译文替换英文列，俄语和波兰语列清空。
+
+- `Scum/Assets/UI/GlobalText.utf16`：正文
+- `GlobalTextWin.utf16`、`GlobalTextWin_KBAndMouse.utf16`：PC 版和键鼠操作的专用文本，编号可与正文重复
+- `Scum/DLC/` 下五个表：霍斯、塔图因、绝地圣殿、两个服装包
+
+`$(A)`、`$(L2)` 一类的记号显示为按键图标，`$1`、`%i`、`%s`、`%.1f` 由程序填入，翻译时要原样保留。过场影片字幕由 `*.subtitle.xml` 按编号引用文本表。
+
+## 字体
+
+`.a2f` 记录字符映射和每个字形的四个贴图坐标，`.dds` 是对应的贴图。字形高度等于行高，宽度就是字距。补丁把原贴图留在左上角，汉字排在周围。
+
+`Korataki18`、`Korataki28`、`Eurostile_LT_Std_Ext_Two_Bold28` 只画标题，字符取自 24 字以内的译文，以节省空间。`Arial20` 只有按键图标，不处理。
+
+用 2,568 个字符试算，159 个资源包都能放下。
+
+## 构建
+
+在仓库根目录用 PowerShell 执行。`NotoSansSC-VF.ttf` 要先放到 `build\fonts`，来源是 [Google Fonts](https://fonts.google.com/noto/specimen/Noto+Sans+SC)。
+
+```powershell
+python -m pip install -r requirements.txt
+.\build.ps1
+python -X utf8 tools\extract.py
+python -X utf8 tools\build_dat.py --locale tests\sample --fill 2500 --out build\test\SWTFU_CN.dat
+.\package.ps1 -Data build\test\SWTFU_CN.dat -Name SWTFU_CN_test -Readme docs\TESTING.md
+```
+
+`extract.py` 默认读取 Steam 的默认安装目录，其他位置用 `--game` 指定。导出的游戏数据放在 `work`，不提交到仓库。
+
+## 离线检查
+
+`build\bin\host.exe` 用和游戏相同的三种读取方式经补丁打开资源包，把虚拟内容写成文件。`tests\verify_pack.py` 将它与原包比较：总大小、名称和布局，未替换的资源逐字节一致，文本表各行各列，字形坐标范围。
+
+离线检查不能证明游戏内的效果。自动换行、与两个修复项目同时运行、内存占用都要在游戏里确认，步骤见[测试步骤](TESTING.md)。
