@@ -1,5 +1,5 @@
 # Collects the plugin, data and licences into dist\<name>. Run build.ps1 and tools\build_dat.py first.
-param([string]$Data = 'build\data\SWTFU_CN.dat', [string]$Name = 'SWTFU_CN', [string]$Readme = 'docs\TESTING.md')
+param([string]$Data = 'build\data\SWTFU_CN.dat', [string]$Name = 'SWTFU_CN', [string]$Readme = 'docs\INSTALL.md')
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $out = "dist\$Name"
