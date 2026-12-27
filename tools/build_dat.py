@@ -144,7 +144,8 @@ def layout(count, cw, ch, sw, sh):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--locale', type=Path, default=ROOT / 'locales' / 'zh-CN' / 'strings')
+    ap.add_argument('--locale', type=Path, nargs='+', help='folders with *.json strings; a missing folder is skipped',
+                    default=[ROOT / 'locales' / 'zh-CN' / 'strings', ROOT / 'official'])
     ap.add_argument('--font', type=Path, default=ROOT / 'build' / 'fonts' / 'NotoSansSC-VF.ttf')
     ap.add_argument('--out', type=Path, default=ROOT / 'build' / 'data' / 'SWTFU_CN.dat')
     ap.add_argument('--fill', type=int, default=0, help='add this many common characters (capacity test)')
@@ -154,7 +155,7 @@ def main():
     known = json.loads((ROOT / 'work' / 'extracted' / 'strings.json').read_text('utf-8'))
 
     tables = {}
-    for f in sorted(a.locale.glob('*.json')):
+    for f in [f for d in a.locale for f in sorted(d.glob('*.json'))]:
         for table, strings in json.loads(f.read_text('utf-8')).items():
             unknown = set(strings) - set(known[table])
             if unknown:

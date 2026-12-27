@@ -40,7 +40,15 @@ UTF-16LE 带 BOM，制表符分隔，列为编号和 en、fr、de、it、es、ru
 
 `Korataki18`、`Korataki28`、`Eurostile_LT_Std_Ext_Two_Bold28` 只画标题，字符取自 24 字以内的译文，以节省空间。`Arial20` 只有按键图标，不处理。
 
-用 2,568 个字符试算，159 个资源包都能放下。
+用 2,568 个字符试算，159 个资源包都能放下。目前的译文用到 2,011 个。
+
+## 译文
+
+- `locales/zh-CN/strings`：自己翻译的 3,289 条，按文本表分文件，格式为 `{文本表: {编号: 译文}}`
+- `official`：425 条直接采用官方中文，129 条由官方句子和自译句子拼成，只保存在本机，不提交
+- `locales/zh-CN/glossary.tsv`：名词表，“官方”取自 Switch 版，“本项目”为自定译名
+
+少数编号在同一张表里出现两次且英文不同，例如 `MENU_INGAME_COMBOS_BLAST_INST`。补丁按编号替换，两行会得到同一条译文，以后一行的英文为准。
 
 ## 构建
 
@@ -50,11 +58,13 @@ UTF-16LE 带 BOM，制表符分隔，列为编号和 en、fr、de、it、es、ru
 python -m pip install -r requirements.txt
 .\build.ps1
 python -X utf8 tools\extract.py
-python -X utf8 tools\build_dat.py --locale tests\sample --fill 2500 --out build\test\SWTFU_CN.dat
-.\package.ps1 -Data build\test\SWTFU_CN.dat -Name SWTFU_CN_test -Readme docs\TESTING.md
+python -X utf8 tools\build_dat.py
+.\package.ps1
 ```
 
 `extract.py` 默认读取 Steam 的默认安装目录，其他位置用 `--game` 指定。导出的游戏数据放在 `work`，不提交到仓库。
+
+`build_dat.py` 默认合并 `locales\zh-CN\strings` 和 `official`，后者不存在时跳过。从自己的 Switch 版导出 `Translations.csv`，放到 `work\switch`，`compare_switch.py` 会将它与 PC 版逐条比较，结果写入 `work`。
 
 ## 离线检查
 

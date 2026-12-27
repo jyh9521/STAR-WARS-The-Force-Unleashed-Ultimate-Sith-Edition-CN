@@ -14,12 +14,12 @@ import tfu  # noqa: E402
 ap = argparse.ArgumentParser(description=__doc__)
 ap.add_argument('original')
 ap.add_argument('virtual')
-ap.add_argument('--locale', type=Path)
+ap.add_argument('--locale', type=Path, nargs='*', default=[])
 a = ap.parse_args()
 o, v = tfu.Pack(a.original), tfu.Pack(a.virtual)
 assert len(o.data) == len(v.data) and o.names == v.names, 'size or names differ'
 tr = {}
-for f in a.locale.glob('*.json') if a.locale else ():
+for f in (f for d in a.locale for f in d.glob('*.json')):
     for t, s in json.loads(f.read_text('utf-8')).items():
         tr.setdefault(t, {}).update(s)
 same = changed = 0

@@ -13,6 +13,7 @@
 /dist/
 /out/
 /work/
+/official/
 /_work/
 /scratch/
 /tmp/
@@ -67,5 +68,7 @@ desktop.ini
 /STAR-WARS-The-Force-Unleashed-Switch-NSP-Base-Game/
 *.nsp
 *.keys
+prod.keys*
+title.keys*
 *.lp
 *.lib
