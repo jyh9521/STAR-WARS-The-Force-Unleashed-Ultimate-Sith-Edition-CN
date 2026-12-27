@@ -8,7 +8,22 @@ extern "C" __declspec(dllimport) void X3DAudioInitialize();
 extern "C" { void* X3DAudioRef = (void*)&X3DAudioInitialize; }
 static volatile bool g_done; static DWORD g_got;
 static void CALLBACK Done(DWORD e, DWORD n, LPOVERLAPPED) { g_got = e ? 0 : n; g_done = true; }
+// Puts the import table back to the kernel32 addresses, as another patch or a copy protection might do.
+static void ResetImports() {
+    BYTE* b = (BYTE*)GetModuleHandleA(0);
+    auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
+    for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(b + nt->OptionalHeader.DataDirectory[1].VirtualAddress); d->Name; ++d) {
+        if (_stricmp((char*)b + d->Name, "KERNEL32.dll")) continue;
+        auto nm = (IMAGE_THUNK_DATA*)(b + d->OriginalFirstThunk), fn = (IMAGE_THUNK_DATA*)(b + d->FirstThunk);
+        for (; nm->u1.AddressOfData; ++nm, ++fn) {
+            DWORD old; VirtualProtect(fn, 4, PAGE_READWRITE, &old);
+            fn->u1.Function = (DWORD)GetProcAddress(GetModuleHandleA("kernel32"), (char*)((IMAGE_IMPORT_BY_NAME*)(b + nm->u1.AddressOfData))->Name);
+            VirtualProtect(fn, 4, old, &old);
+        }
+    }
+}
 int main(int c, char** v) { // host <pack> <out> <mode: sync|ov|ex>, or host open <packs...>
+    if (getenv("RESET_IMPORTS")) ResetImports();
     if (c > 2 && !strcmp(v[1], "open")) { // only builds the views; results are in the log
         for (int i = 2; i < c; ++i) {
             HANDLE h = CreateFileA(v[i], GENERIC_READ, 0, 0, OPEN_EXISTING, 0, 0);

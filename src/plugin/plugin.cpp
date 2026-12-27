@@ -57,14 +57,18 @@ typedef HANDLE (WINAPI* CreateFileA_t)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUT
 typedef BOOL (WINAPI* ReadFile_t)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
 typedef BOOL (WINAPI* ReadFileEx_t)(HANDLE, LPVOID, DWORD, LPOVERLAPPED, LPOVERLAPPED_COMPLETION_ROUTINE);
 typedef BOOL (WINAPI* CloseHandle_t)(HANDLE);
+static CreateFileA_t  o_CreateFileA;
+static ReadFile_t     o_ReadFile;
+static ReadFileEx_t   o_ReadFileEx;
+static CloseHandle_t  o_CloseHandle;
 
 struct File {
     HANDLE h = INVALID_HANDLE_VALUE;
     uint32_t size = 0;
     SRWLOCK lock = SRWLOCK_INIT;
-    ~File() { if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h); }
+    ~File() { if (h != INVALID_HANDLE_VALUE) o_CloseHandle(h); }
     bool Open(const char* p) {
-        h = ::CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        h = o_CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
         size = ::GetFileSize(h, nullptr);
@@ -74,7 +78,7 @@ struct File {
         AcquireSRWLockExclusive(&lock);
         DWORD got = 0;
         bool ok = ::SetFilePointer(h, (LONG)off, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
-                  ::ReadFile(h, dst, n, &got, nullptr) && got == n;
+                  o_ReadFile(h, dst, n, &got, nullptr) && got == n;
         ReleaseSRWLockExclusive(&lock);
         return ok;
     }
@@ -332,12 +336,12 @@ static Segment Composed(uint64_t key, const Bytes* content) {
     auto f = std::make_shared<File>();
     if (content) {
         std::string tmp = path + ".tmp";
-        HANDLE h = ::CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE h = o_CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         DWORD wr = 0;
         uint64_t sum = Hash(content->data(), content->size());
         bool ok = h != INVALID_HANDLE_VALUE && ::WriteFile(h, content->data(), (DWORD)content->size(), &wr, nullptr) &&
                   wr == content->size() && ::WriteFile(h, &sum, 8, &wr, nullptr) && wr == 8;
-        if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+        if (h != INVALID_HANDLE_VALUE) o_CloseHandle(h);
         if (ok && ::MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) && f->Open(path.c_str())) {
             s.file = f;
         } else {
@@ -485,11 +489,6 @@ static std::shared_ptr<Pack> BuildPack(const char* path) {
 }
 
 // ------------------------------------------------------------------- hooks
-static CreateFileA_t  o_CreateFileA;
-static ReadFile_t     o_ReadFile;
-static ReadFileEx_t   o_ReadFileEx;
-static CloseHandle_t  o_CloseHandle;
-
 static std::shared_ptr<Pack> Find(HANDLE h) {
     AcquireSRWLockShared(&g_packLock);
     auto it = g_packs.find(h);
@@ -504,10 +503,13 @@ static HANDLE WINAPI h_CreateFileA(LPCSTR name, DWORD access, DWORD share, LPSEC
         size_t l = strlen(name);
         pack = l > 6 && !_stricmp(name + l - 6, "_pc.lp");
     }
+    static LONG seen = 0; // the first few names show in the log whether the game's file access arrives here
+    if (name && seen < 5 && InterlockedIncrement(&seen) <= 5) Log("open: %s", name);
     if (pack) share |= FILE_SHARE_READ;
     HANDLE h = o_CreateFileA(name, access, share, sa, disp, flags, tmpl);
     DWORD err = GetLastError();
     if (h == INVALID_HANDLE_VALUE) return h;
+    if (!pack && !Find(h)) { SetLastError(err); return h; }
     std::shared_ptr<Pack> p;
     if (pack) {
         AcquireSRWLockExclusive(&g_buildLock);
@@ -565,12 +567,45 @@ static BOOL WINAPI h_ReadFileEx(HANDLE h, LPVOID buf, DWORD n, LPOVERLAPPED ov, 
 }
 
 static BOOL WINAPI h_CloseHandle(HANDLE h) {
+    if (!Find(h)) return o_CloseHandle(h);
     AcquireSRWLockExclusive(&g_packLock);
     std::shared_ptr<Pack> keep;
     auto it = g_packs.find(h);
     if (it != g_packs.end()) { keep = it->second; g_packs.erase(it); }
     ReleaseSRWLockExclusive(&g_packLock);
     return o_CloseHandle(h);
+}
+
+// kernel32 forwards these functions with "jmp [slot]". Changing the slot catches every caller,
+// including modules whose import table is rewritten after this DLL has started.
+struct Slot { void** at; void* old; };
+static Slot g_slots[4];
+static bool SetSlot(void** at, void* fn) {
+    DWORD prot;
+    if (!VirtualProtect(at, sizeof(void*), PAGE_READWRITE, &prot)) return false;
+    InterlockedExchangePointer(at, fn);
+    VirtualProtect(at, sizeof(void*), prot, &prot);
+    return true;
+}
+static int PatchKernel(HMODULE k) {
+    struct { const char* name; void* hook; void** orig; } t[] = {
+        { "CreateFileA", (void*)h_CreateFileA, (void**)&o_CreateFileA }, { "ReadFile", (void*)h_ReadFile, (void**)&o_ReadFile },
+        { "ReadFileEx", (void*)h_ReadFileEx, (void**)&o_ReadFileEx }, { "CloseHandle", (void*)h_CloseHandle, (void**)&o_CloseHandle } };
+    Slot s[4];
+    for (int i = 0; i < 4; ++i) { // all or nothing
+        const uint8_t* p = (const uint8_t*)GetProcAddress(k, t[i].name);
+        if (p && p[0] == 0x8B && p[1] == 0xFF) p += 2;
+        if (!p || p[0] != 0xFF || p[1] != 0x25) return 0;
+        memcpy(&s[i].at, p + 2, 4);
+        s[i].old = *s[i].at;
+    }
+    for (int i = 0; i < 4; ++i) *t[i].orig = s[i].old;
+    for (int i = 0; i < 4; ++i) {
+        if (SetSlot(s[i].at, t[i].hook)) { g_slots[i] = s[i]; continue; }
+        while (i--) { SetSlot(g_slots[i].at, g_slots[i].old); g_slots[i].at = nullptr; }
+        return 0;
+    }
+    return 4;
 }
 
 static int PatchImports(HMODULE mod) {
@@ -635,9 +670,14 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
         o_ReadFile = (ReadFile_t)GetProcAddress(k, "ReadFile");
         o_ReadFileEx = (ReadFileEx_t)GetProcAddress(k, "ReadFileEx");
         o_CloseHandle = (CloseHandle_t)GetProcAddress(k, "CloseHandle");
-        int a = PatchImports(GetModuleHandleA(nullptr));
-        int b = PatchImports(GetModuleHandleA("ScumLibLEC_Retail.dll"));
-        Log("SWTFU_CN loaded; hooks: game %d, ScumLib %d", a, b);
+        int n = PatchKernel(k), a = 0, b = 0;
+        if (!n) {
+            a = PatchImports(GetModuleHandleA(nullptr));
+            b = PatchImports(GetModuleHandleA("ScumLibLEC_Retail.dll"));
+        }
+        Log("SWTFU_CN 2 loaded; hooks: kernel32 %d, game %d, ScumLib %d", n, a, b);
+    } else if (why == DLL_PROCESS_DETACH) {
+        for (auto& s : g_slots) if (s.at) SetSlot(s.at, s.old);
     }
     return TRUE;
 }

@@ -4,7 +4,9 @@
 
 ## 加载方式
 
-`SWTFU.exe` 静态导入 `X3DAudio1_6.dll` 的两个函数。汉化的 `X3DAudio1_6.dll` 把它们转给系统目录里的原版，并替换主程序和 `ScumLibLEC_Retail.dll` 导入表中的 `CreateFileA`、`ReadFile`、`ReadFileEx`、`CloseHandle`。
+`SWTFU.exe` 静态导入 `X3DAudio1_6.dll` 的两个函数。汉化的 `X3DAudio1_6.dll` 把它们转给系统目录里的原版，并接管 `CreateFileA`、`ReadFile`、`ReadFileEx`、`CloseHandle`。
+
+`kernel32.dll` 里这四个函数都是 `jmp [地址]` 形式的转发，补丁替换的是这个地址，进程内所有经过 `kernel32.dll` 的调用都会经过补丁。最初只替换主程序和 `ScumLibLEC_Retail.dll` 的导入表，游戏实测时补丁已加载，却没有收到任何资源包的读取，画面仍是英文。离线把导入表改回原值可以得到同样的现象。如果系统的转发形式不同，补丁会退回替换导入表的方式。
 
 没有使用 `dinput8.dll`，因为两个修复项目都带有自己的 `dinput8.dll`，而且加载规则不同：一个加载 `DK_*.dll`，另一个只加载 `SWTFUAdvancedConfigurator.asi`。
 
