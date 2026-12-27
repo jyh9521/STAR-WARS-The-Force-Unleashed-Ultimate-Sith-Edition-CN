@@ -1,11 +1,13 @@
 {
-  "movie": "Scum/runtime/fmvSubtitles/FMV-CineBlock_01-WMV9_HD_STEREO.subtitle.xml",
-  "table": "Scum/Assets/UI/GlobalText.utf16",
-  "lines": [
-    ["SUBTITLE_FRACTURE_PETER1", 1.0, 4.9, "很久以前，在一个遥远的银河系……"],
-    ["SUBTITLE_FRACTURE_JIM1", 14.5, 21.0, "原力释放"],
-    ["SUBTITLE_FRACTURE_PETER2_1", 51.0, 60.0, "银河系濒临彻底的黑暗。邪恶的银河帝国推翻了旧共和国，无数世界笼罩在恐惧之中。"],
-    ["SUBTITLE_FRACTURE_PETER2_2", 60.5, 69.5, "绝地武士几乎被消灭殆尽，只有少数人逃脱帝国军的追捕，隐匿于银河系各处。"],
-    ["SUBTITLE_FRACTURE_DENNY1", 70.0, 80.0, "皇帝的间谍在伍基人的母星卡西克星上发现了一名孤身的绝地武士。西斯领主达斯·维达奉命前去将他消灭……"]
-  ]
+  "movie": "FMV/FMV-CineBlock_01-WMV9_HD_STEREO.bik",
+  "size": [1280, 720, 5465],
+  "card": ["很久以前，", "在一个遥远的银河系……"],
+  "title": "原力释放",
+  "crawl": [
+    ["银河系濒临彻底的黑暗。邪恶的", "银河帝国推翻了旧共和国，如今", "无数世界都笼罩在恐惧之中。"],
+    ["绝地武士几乎被消灭殆尽。只有", "少数人逃脱了帝国军的追捕，在", "银河系各处隐匿行踪。"],
+    ["皇帝的间谍发现，伍基人的母星", "卡西克星上藏着一名孤身的绝地", "武士。西斯领主达斯·维达奉命", "前去将他消灭……"]
+  ],
+  "subtitles": "Scum/runtime/fmvSubtitles/FMV-CineBlock_01-WMV9_HD_STEREO.subtitle.xml",
+  "table": "Scum/Assets/UI/GlobalText.utf16"
 }

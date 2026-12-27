@@ -62,6 +62,8 @@ static CreateFileA_t  o_CreateFileA;
 static ReadFile_t     o_ReadFile;
 static ReadFileEx_t   o_ReadFileEx;
 static CloseHandle_t  o_CloseHandle;
+typedef int32_t (__stdcall* BinkDoFrame_t)(uint32_t* bink);
+static BinkDoFrame_t  o_BinkDoFrame;
 
 struct File {
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -106,6 +108,10 @@ struct Data {
     std::map<std::string, Bytes> files; // replaced as a whole
 };
 
+// Chinese text for the opening movie, which has its English text in the picture.
+struct Mask { uint32_t x, y, w, h, from, to; Bytes px; };
+struct Movie { uint32_t w = 0, h = 0, frames = 0; Mask card, crawl; std::vector<Mask> subs; };
+
 static std::string Lower(std::string s) {
     for (char& c : s) if (c >= 'A' && c <= 'Z') c += 32;
     return s;
@@ -116,7 +122,7 @@ static std::unique_ptr<Data> LoadData() {
     std::string p = std::string(g_dir) + "SWTFU_CN\\SWTFU_CN.dat";
     Need(d->file.Open(p.c_str()), "SWTFU_CN.dat not found");
     Bytes h = d->file.Get(0, 16);
-    Need(!memcmp(h.data(), "SFCN", 4) && U32(&h[4]) == 2, "SWTFU_CN.dat has an unsupported format");
+    Need(!memcmp(h.data(), "SFCN", 4) && U32(&h[4]) == 3, "SWTFU_CN.dat has an unsupported format");
     uint32_t metaSize = U32(&h[8]);
     Bytes m = d->file.Get(16, metaSize);
     d->id = Hash(m.data(), m.size(), Hash(h.data(), h.size()));
@@ -158,6 +164,30 @@ static std::unique_ptr<Data> LoadData() {
         o += len;
     }
     return d;
+}
+
+static std::unique_ptr<Movie> LoadMovie() {
+    std::unique_ptr<Movie> v(new Movie);
+    File f;
+    std::string p = std::string(g_dir) + "SWTFU_CN\\SWTFU_CN.dat";
+    Need(f.Open(p.c_str()), "SWTFU_CN.dat not found");
+    Bytes h = f.Get(0, 16);
+    Need(!memcmp(h.data(), "SFCN", 4) && U32(&h[4]) == 3, "SWTFU_CN.dat has an unsupported format");
+    // The last four bytes of the header block hold the size of the movie record in front of them.
+    uint32_t end = 16 + U32(&h[8]), size = U32(&f.Get(end - 4, 4)[0]);
+    Need(size >= 16 + 56 && size % 28 == 16 && size < 4096, "bad movie record");
+    Bytes m = f.Get(end - 4 - size, size);
+    v->w = U32(&m[0]); v->h = U32(&m[4]); v->frames = U32(&m[8]);
+    Need(U32(&m[12]) == (size - 16) / 28 && v->w == 1280 && v->h == 720, "bad movie record");
+    for (uint32_t i = 0; i < U32(&m[12]); ++i) {
+        const uint8_t* q = &m[16 + i * 28];
+        Mask k{ U32(q), U32(q + 4), U32(q + 8), U32(q + 12), U32(q + 16), U32(q + 20), Bytes() };
+        uint32_t planes = i < 2 ? 1 : 2; // subtitles: letters, then letters with their dark edge
+        Need(k.w && k.w <= 2048 && k.h && k.h <= 4096 && (i == 1 || (k.x + k.w <= v->w && k.y + k.h <= v->h)), "bad movie mask");
+        k.px = f.Get(U32(q + 24), k.w * k.h * planes);
+        if (i == 0) v->card = std::move(k); else if (i == 1) v->crawl = std::move(k); else v->subs.push_back(std::move(k));
+    }
+    return v;
 }
 
 // -------------------------------------------------------- asset composition
@@ -570,7 +600,9 @@ static std::shared_ptr<Pack> Find(HANDLE h) {
     return p;
 }
 
+static bool PatchBink();
 static HANDLE WINAPI h_CreateFileA(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD flags, HANDLE tmpl) {
+    if (!o_BinkDoFrame) PatchBink(); // binkw32.dll came later than this DLL
     bool pack = false;
     if (name && !(access & (GENERIC_WRITE | FILE_WRITE_DATA))) {
         size_t l = strlen(name);
@@ -718,6 +750,203 @@ static int PatchImports(HMODULE mod) {
     return done;
 }
 
+// ------------------------------------------------------------ opening movie
+// binkw32.dll decodes into buffers of the caller. After each frame of the opening movie the English text is
+// painted over with Chinese text. The decoder predicts the next frame from this one, so the decoded picture
+// is put back before it runs again.
+struct BinkPlane { int32_t allocate; uint8_t* data; uint32_t pitch; };
+struct BinkBuffers { int32_t total; uint32_t yw, yh, cw, ch, frame; BinkPlane set[2][4]; }; // Y, cR, cB, alpha
+
+// Frame numbers count from 0. The crawl lies on a plane: a row y of the picture shows the point
+// 1 / (y + HORIZON) of it, and the text moves along the plane at constant speed.
+static const uint32_t CARD0 = 30, CARD1 = 156, CLEAN = 440, LOGO_GONE = 540, CRAWL1 = 2720, FADE0 = 2540, FADE1 = 2700;
+static const uint32_t SPLIT = 500, TOP = 136, FAR_END = 290;
+static const float HORIZON = 78.f, WIDTH = 1.235f, CENTRE = 638.5f, START = 0.001497f, SPEED = 1.844e-6f, START_FRAME = 585.f;
+static const float DEPTH = 731000.f; // texels per unit of 1 / (y + HORIZON)
+
+struct Overlay {
+    std::unique_ptr<Movie> movie;
+    const uint32_t* bink = nullptr;
+    Bytes kept[3], sky[3];
+    std::vector<float> sum; // summed area table of the crawl
+    uint32_t last = 0, set = 0;
+    bool painted = false, failed = false, skyA = false, skyB = false;
+};
+static Overlay g_ov;
+
+static void CopyPlane(Bytes& to, const BinkPlane& p, uint32_t w, uint32_t y0, uint32_t y1) {
+    for (uint32_t y = y0; y < y1; ++y) memcpy(&to[y * w], p.data + y * p.pitch, w);
+}
+static void PutPlane(const BinkPlane& p, const Bytes& from, uint32_t w, uint32_t y0, uint32_t y1) {
+    for (uint32_t y = y0; y < y1; ++y) memcpy(p.data + y * p.pitch, &from[y * w], w);
+}
+static uint8_t Mix(uint8_t a, float b, float k) { return (uint8_t)(a + (b - a) * k + .5f); }
+
+// Blends a coverage map of the whole picture (rows y0 to y1, both even) with one colour.
+static void Blend(const BinkPlane* p, const std::vector<float>& a, uint32_t w, uint32_t y0, uint32_t y1, float Y, float cr, float cb) {
+    for (uint32_t y = y0; y < y1; ++y) {
+        uint8_t* d = p[0].data + y * p[0].pitch;
+        for (uint32_t x = 0; x < w; ++x) if (a[y * w + x] > 0) d[x] = Mix(d[x], Y, a[y * w + x]);
+    }
+    for (uint32_t y = y0 / 2; y < y1 / 2; ++y) {
+        uint8_t *r = p[1].data + y * p[1].pitch, *b = p[2].data + y * p[2].pitch;
+        for (uint32_t x = 0; x < w / 2; ++x) {
+            const float* q = &a[y * 2 * w + x * 2];
+            float k = (q[0] + q[1] + q[w] + q[w + 1]) / 4;
+            if (k > 0) { r[x] = Mix(r[x], cr, k); b[x] = Mix(b[x], cb, k); }
+        }
+    }
+}
+
+static void DrawMask(std::vector<float>& a, const Mask& m, uint32_t plane, uint32_t w, float k) {
+    const uint8_t* s = &m.px[plane * m.w * m.h];
+    for (uint32_t y = 0; y < m.h; ++y) for (uint32_t x = 0; x < m.w; ++x) a[(m.y + y) * w + m.x + x] = s[y * m.w + x] * k / 255.f;
+}
+
+static void DrawCrawl(std::vector<float>& a, const Mask& m, uint32_t w, uint32_t h, uint32_t n) {
+    const uint32_t W = m.w + 1;
+    if (g_ov.sum.empty()) {
+        g_ov.sum.assign((size_t)W * (m.h + 1), 0.f);
+        for (uint32_t y = 0; y < m.h; ++y) { // per column only: rows are summed after the vertical filter
+            for (uint32_t x = 0; x < m.w; ++x) g_ov.sum[(y + 1) * W + x] = g_ov.sum[y * W + x] + m.px[y * m.w + x] / 255.f;
+        }
+    }
+    float head = START + SPEED * ((float)n - START_FRAME);
+    float fade = n <= FADE0 ? 1.f : n >= FADE1 ? 0.f : (float)(FADE1 - n) / (FADE1 - FADE0);
+    std::vector<float> line(W);
+    auto at = [&](float y) { return std::min(std::max((head - 1 / (y + HORIZON)) * DEPTH, 0.f), (float)m.h); };
+    for (uint32_t y = TOP; y < h; ++y) {
+        float t0 = at((float)y), t1 = at((float)y + 1);
+        if (t1 - t0 < 1e-3f) continue;
+        uint32_t i0 = std::min((uint32_t)t0, m.h - 1), i1 = std::min((uint32_t)t1, m.h - 1);
+        float f0 = t0 - i0, f1 = t1 - i1, total = 0;
+        const float *p0 = &g_ov.sum[i0 * W], *p1 = &g_ov.sum[i1 * W];
+        // Rows partly outside the text keep the full footprint as the divisor.
+        float foot = (1 / (y + HORIZON) - 1 / (y + 1 + HORIZON)) * DEPTH;
+        for (uint32_t x = 0; x < m.w; ++x) {
+            line[x] = total;
+            total += (p1[x] + (p1[x + W] - p1[x]) * f1 - p0[x] - (p0[x + W] - p0[x]) * f0) / foot;
+        }
+        line[m.w] = total;
+        float width = WIDTH * (y + .5f + HORIZON), step = m.w / width, left = CENTRE - width / 2;
+        float k = fade * std::min(1.f, (float)(y - TOP) / (FAR_END - TOP)) / step;
+        auto col = [&](float u) {
+            u = std::min(std::max(u, 0.f), (float)m.w);
+            uint32_t i = std::min((uint32_t)u, m.w - 1);
+            return line[i] + (line[i + 1] - line[i]) * (u - i);
+        };
+        uint32_t x0 = (uint32_t)std::max(0.f, left), x1 = std::min(w, (uint32_t)(left + width) + 2);
+        float prev = col((x0 - left) * step);
+        for (uint32_t x = x0; x < x1; ++x) {
+            float next = col((x + 1 - left) * step);
+            a[y * w + x] = std::min(1.f, (next - prev) * k);
+            prev = next;
+        }
+    }
+}
+
+static void PaintFrame(const BinkPlane* p, uint32_t n) {
+    const Movie& m = *g_ov.movie;
+    const uint32_t w = m.w, h = m.h, cw = w / 2, ch = h / 2;
+    auto keep = [&](Bytes* to, uint32_t y0, uint32_t y1) {
+        for (int i = 0; i < 3; ++i) to[i].resize(i ? cw * ch : w * h);
+        CopyPlane(to[0], p[0], w, y0, y1);
+        for (int i = 1; i < 3; ++i) CopyPlane(to[i], p[i], cw, y0 / 2, y1 / 2);
+    };
+    const Mask* sub = nullptr;
+    for (const Mask& s : m.subs) if (n >= s.from && n < s.to) sub = &s;
+    bool card = n >= CARD0 && n < CARD1, crawl = n > CLEAN && n < CRAWL1;
+    if (n == CLEAN) { keep(g_ov.sky, 0, h); g_ov.skyA = true; }
+    if (n == LOGO_GONE && g_ov.skyA) { keep(g_ov.sky, 0, SPLIT); g_ov.skyB = true; }
+    if (crawl && !(n < LOGO_GONE ? g_ov.skyA : g_ov.skyB)) crawl = false;
+    if (!sub && !card && !crawl) return;
+    keep(g_ov.kept, 0, h);
+    g_ov.painted = true;
+    std::vector<float> a((size_t)w * h);
+    if (card) {
+        uint8_t peak = 16;
+        for (uint32_t y = 260; y < 456; ++y) for (uint32_t x = 100; x < 1184; ++x) peak = std::max(peak, p[0].data[y * p[0].pitch + x]);
+        for (uint32_t y = 0; y < h; ++y) memset(p[0].data + y * p[0].pitch, 16, w);
+        for (int i = 1; i < 3; ++i) for (uint32_t y = 0; y < ch; ++y) memset(p[i].data + y * p[i].pitch, 128, cw);
+        DrawMask(a, m.card, 0, w, std::min(1.f, (peak - 16) / 95.f)); // follows the fade of the original
+        Blend(p, a, w, 0, h, 98, 84, 170);
+    } else if (crawl) {
+        uint32_t y0 = n < LOGO_GONE ? SPLIT : 0;
+        PutPlane(p[0], g_ov.sky[0], w, y0, h);
+        for (int i = 1; i < 3; ++i) PutPlane(p[i], g_ov.sky[i], cw, y0 / 2, ch);
+        DrawCrawl(a, m.crawl, w, h, n);
+        Blend(p, a, w, 0, h, 175, 160, 60);
+    } else {
+        float k = std::min(1.f, std::min(n - sub->from + 1, sub->to - n) / 5.f);
+        uint32_t y0 = sub->y & ~1u, y1 = std::min(h, (sub->y + sub->h + 1) & ~1u);
+        DrawMask(a, *sub, 1, w, k);
+        Blend(p, a, w, y0, y1, 16, 128, 128);
+        DrawMask(a, *sub, 0, w, k);
+        Blend(p, a, w, y0, y1, 225, 128, 128);
+    }
+}
+
+static int32_t __stdcall h_BinkDoFrame(uint32_t* bink) {
+    Overlay& o = g_ov;
+    BinkBuffers* b = bink ? *(BinkBuffers**)((uint8_t*)bink + 0xBC) : nullptr;
+    bool ours = false;
+    if (bink && b && bink[0] == 1280 && bink[1] == 720 && !o.failed) {
+        if (!o.movie) {
+            try { o.movie = LoadMovie(); }
+            catch (const Fail& f) { o.failed = true; Log("opening movie: original text kept (%s)", f.why); }
+            catch (const std::exception& e) { o.failed = true; Log("opening movie: original text kept (%s)", e.what()); }
+        }
+        ours = o.movie && bink[2] == o.movie->frames && b->yw >= 1280 && b->yh >= 720 && b->total >= 1 && b->total <= 2;
+    }
+    if (!ours) return o_BinkDoFrame(bink);
+    uint32_t n = bink[3] - 1;
+    if (bink != o.bink || n < o.last) { // a new playback
+        if (n == 0) Log("opening movie: Chinese text on");
+        if (bink != o.bink || n == 0) o.painted = false;
+        o.skyA = o.skyB = false;
+    }
+    o.bink = bink; o.last = n;
+    if (o.painted && o.set < (uint32_t)b->total) {
+        const BinkPlane* p = b->set[o.set];
+        if (p[0].data && p[1].data && p[2].data) {
+            PutPlane(p[0], o.kept[0], 1280, 0, 720);
+            for (int i = 1; i < 3; ++i) PutPlane(p[i], o.kept[i], 640, 0, 360);
+        }
+    }
+    o.painted = false;
+    int32_t r = o_BinkDoFrame(bink);
+    o.set = b->frame;
+    if (o.set < (uint32_t)b->total) {
+        const BinkPlane* p = b->set[o.set];
+        if (p[0].data && p[1].data && p[2].data) {
+            try { PaintFrame(p, n); }
+            catch (const std::exception&) { o.failed = !o.painted; }
+        }
+    }
+    if (n + 1 >= CRAWL1 && !o.sum.empty()) std::vector<float>().swap(o.sum);
+    return r;
+}
+
+// Replaces the first instructions of BinkDoFrame (push ebp; mov ebp, esp; and esp, -8) with a jump.
+static bool PatchBink() {
+    static volatile LONG tried = 0;
+    HMODULE m = GetModuleHandleA("binkw32.dll");
+    uint8_t* p = m ? (uint8_t*)GetProcAddress(m, "_BinkDoFrame@4") : nullptr;
+    static const uint8_t want[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8 };
+    if (!p || InterlockedExchange(&tried, 1) || memcmp(p, want, 6)) return false;
+    uint8_t* t = (uint8_t*)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!t) return false;
+    memcpy(t, p, 6);
+    t[6] = 0xE9; Put32(t + 7, (uint32_t)(p + 6 - (t + 11)));
+    DWORD old;
+    if (!VirtualProtect(t, 16, PAGE_EXECUTE_READ, &old) || !VirtualProtect(p, 6, PAGE_EXECUTE_READWRITE, &old)) return false;
+    o_BinkDoFrame = (BinkDoFrame_t)t;
+    p[0] = 0xE9; Put32(p + 1, (uint32_t)((uint8_t*)h_BinkDoFrame - (p + 5))); p[5] = 0x90;
+    VirtualProtect(p, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 6);
+    return true;
+}
+
 // ------------------------------------------------------------ X3DAudio proxy
 static FARPROC Real(const char* name) {
     static HMODULE m = nullptr;
@@ -755,7 +984,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
             a = PatchImports(GetModuleHandleA(nullptr));
             b = PatchImports(GetModuleHandleA("ScumLibLEC_Retail.dll"));
         }
-        Log("SWTFU_CN 4 loaded; hooks: kernel32 %d, game %d, ScumLib %d", n, a, b);
+        bool movie = PatchBink();
+        Log("SWTFU_CN 5 loaded; hooks: kernel32 %d, game %d, ScumLib %d, movie %d", n, a, b, movie);
     } else if (why == DLL_PROCESS_DETACH) {
         for (auto& s : g_slots) if (s.at) SetSlot(s.at, s.old);
     }

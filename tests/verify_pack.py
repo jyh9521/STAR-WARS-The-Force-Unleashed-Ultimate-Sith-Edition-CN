@@ -9,6 +9,7 @@ import sys
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import build_dat  # noqa: E402
 import tfu  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__)
@@ -19,7 +20,10 @@ ap.add_argument('--intro', type=Path, default=Path(__file__).resolve().parents[1
 a = ap.parse_args()
 o, v = tfu.Pack(a.original), tfu.Pack(a.virtual)
 assert len(o.data) == len(v.data) and o.names == v.names, 'size or names differ'
-tr = {t: {k: tfu.breakable(s) for k, s in d.items()} for t, d in tfu.load_strings(a.locale, a.intro).items()}
+tr = {t: {k: tfu.breakable(s) for k, s in d.items()} for t, d in tfu.load_strings(a.locale).items()}
+for d in tr.values():  # drawn with half-width glyphs under private codes
+    for k in build_dat.SQUASHED.keys() & d.keys():
+        d[k] = ''.join(chr(build_dat.PRIVATE + i) for i in range(len(d[k])))
 intro = json.loads(a.intro.read_text('utf-8'))
 same = changed = 0
 at = 0
@@ -52,7 +56,7 @@ for i, n in enumerate(o.names):
             assert 0 <= b[0] < b[2] <= q.width and 0 <= b[1] < b[3] <= q.height, (n, c)
             assert c < 0x100 or c == 0x2002 or c not in p.map or q.map[c] >= p.count or q.map[c] == p.map[c]
     elif low.endswith('.subtitle.xml'):
-        assert n == intro['movie'] and y == tfu.merge_subtitles(x, intro['lines']), n
+        assert n == intro['subtitles'] and y == tfu.retire_subtitles(x), n
     else:
         im = Image.open(io.BytesIO(y))
         im.load()

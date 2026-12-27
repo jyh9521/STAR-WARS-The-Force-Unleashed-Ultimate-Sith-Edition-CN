@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import mmap
+import re
 import struct
 from pathlib import Path
 
@@ -86,26 +87,25 @@ def breakable(text):
     return ''.join(out)
 
 
-def load_strings(folders, intro=None):
+def load_strings(folders):
     """Merged translations {table: {id: text}} as they are written in the locale files."""
     tables = {}
     for f in [f for d in folders for f in sorted(Path(d).glob('*.json'))]:
         for table, strings in json.loads(f.read_text('utf-8')).items():
             tables.setdefault(table, {}).update(strings)
-    if intro and Path(intro).exists():
-        i = json.loads(Path(intro).read_text('utf-8'))
-        tables.setdefault(i['table'], {}).update({k: t for k, _, _, t in i['lines']})
     return tables
 
 
-def merge_subtitles(data, lines):
-    """Add (id, start, end) entries in front of the ones in a *.subtitle.xml file."""
-    entry = ('\t\t<E>\r\n\t\t\t<sSubtitleId>{}</sSubtitleId>\r\n\t\t\t<fStart>{}</fStart>\r\n'
-             '\t\t\t<fEnd>{}</fEnd>\r\n\t\t</E>\r\n')
-    s = data.decode('ascii')
-    nl = '\r\n' if '\r\n' in s else '\n'
-    at = s.index('<subtitles>') + len('<subtitles>') + len(nl)
-    return (s[:at] + ''.join(entry.format(k, a, b) for k, a, b, _ in lines).replace('\r\n', nl) + s[at:]).encode('ascii')
+def subtitle_lines(data):
+    """Entries of a *.subtitle.xml file as (id, start, end) in seconds."""
+    return [(k, float(a), float(b)) for k, a, b in re.findall(
+        r'<sSubtitleId>(.*?)</sSubtitleId>\s*<fStart>(.*?)</fStart>\s*<fEnd>(.*?)</fEnd>', data.decode('ascii'))]
+
+
+def retire_subtitles(data):
+    """Move every entry far behind the end of the movie, so the game never shows it."""
+    s = re.sub(r'(<fStart>).*?(</fStart>)', r'\g<1>9000\2', data.decode('ascii'))
+    return re.sub(r'(<fEnd>).*?(</fEnd>)', r'\g<1>9001\2', s).encode('ascii')
 
 
 def game_dir(arg=None):

@@ -2,6 +2,8 @@
 // writes the virtual file to disk, so it can be compared with the original.
 #include <windows.h>
 #include <cstdio>
+#include <cstdlib>
+#include <malloc.h>
 #include <string>
 #include <vector>
 #pragma comment(linker, "/include:_X3DAudioRef")
@@ -69,9 +71,51 @@ static int GameReads(int c, char** v) { // host game <game folder> <packs, relat
     printf("%d packs read through the game's file class, %d failed\n", c - 3, bad);
     return bad ? 13 : 0;
 }
+// Plays the start of a movie with the game's binkw32.dll into two system memory buffers, as the game does, and
+// writes the chosen frames (Y, then cR and cB) to <out>.<frame>.yuv.
+static int PlayMovie(int c, char** v) { // host movie <game folder> <movie> <out> <last frame> <frames...>
+    struct Plane { int allocate; BYTE* data; DWORD pitch; };
+    struct Buffers { int total; DWORD yw, yh, cw, ch, frame; Plane set[2][4]; };
+    HMODULE m = LoadLibraryA("binkw32.dll"); // a copy next to this program
+    if (!m) return 20;
+    auto open = (DWORD*(__stdcall*)(const char*, DWORD))GetProcAddress(m, "_BinkOpen@8");
+    auto info = (void(__stdcall*)(DWORD*, Buffers*))GetProcAddress(m, "_BinkGetFrameBuffersInfo@8");
+    auto reg = (void(__stdcall*)(DWORD*, Buffers*))GetProcAddress(m, "_BinkRegisterFrameBuffers@8");
+    auto run = (int(__stdcall*)(DWORD*))GetProcAddress(m, "_BinkDoFrame@4");
+    auto next = (void(__stdcall*)(DWORD*))GetProcAddress(m, "_BinkNextFrame@4");
+    auto close = (void(__stdcall*)(DWORD*))GetProcAddress(m, "_BinkClose@4");
+    auto track = (void(__stdcall*)(DWORD, DWORD*))GetProcAddress(m, "_BinkSetSoundTrack@8");
+    if (!open || !info || !reg || !run || !next || !close || !track) return 21;
+    track(0, 0);
+    DWORD* b = open((std::string(v[2]) + "\\" + v[3]).c_str(), 0x4000 | 0x400); // sound track list, own buffers
+    if (!b) return 22;
+    Buffers f = {}; info(b, &f);
+    printf("%lux%lu, %lu frames, %d buffers of %lux%lu, chroma %lux%lu\n", b[0], b[1], b[2], f.total, f.yw, f.yh, f.cw, f.ch);
+    for (int i = 0; i < f.total; ++i) for (int k = 0; k < 4; ++k) {
+        Plane& p = f.set[i][k]; if (!p.allocate) continue;
+        p.pitch = ((k == 1 || k == 2 ? f.cw : f.yw) + 63) & ~63; p.data = (BYTE*)_aligned_malloc(p.pitch * f.yh, 16);
+        memset(p.data, 0, p.pitch * f.yh);
+    }
+    reg(b, &f);
+    DWORD last = atoi(v[5]); LARGE_INTEGER q, t0, t1, worst = {}; QueryPerformanceFrequency(&q); double sum = 0;
+    for (DWORD n = 0; n <= last; ++n) {
+        QueryPerformanceCounter(&t0); run(b); QueryPerformanceCounter(&t1);
+        t1.QuadPart -= t0.QuadPart; sum += (double)t1.QuadPart; if (t1.QuadPart > worst.QuadPart) worst = t1;
+        for (int i = 6; i < c; ++i) if ((DWORD)atoi(v[i]) == n) {
+            FILE* o = fopen((std::string(v[4]) + "." + v[i] + ".yuv").c_str(), "wb"); Plane* p = f.set[f.frame];
+            for (int k = 0; k < 3; ++k) for (DWORD y = 0; y < b[1] >> (k ? 1 : 0); ++y) fwrite(p[k].data + y * p[k].pitch, 1, b[0] >> (k ? 1 : 0), o);
+            fclose(o);
+        }
+        if (n < last) next(b);
+    }
+    printf("%.1f ms per frame, slowest %.1f ms\n", sum * 1000 / q.QuadPart / (last + 1), worst.QuadPart * 1000. / q.QuadPart);
+    close(b);
+    return 0;
+}
 int main(int c, char** v) { // host <pack> <out> <mode: sync|ov|ex>, or host open <packs...>
     if (getenv("RESET_IMPORTS")) ResetImports();
     if (c > 3 && !strcmp(v[1], "game")) return GameReads(c, v);
+    if (c > 5 && !strcmp(v[1], "movie")) return PlayMovie(c, v);
     if (c > 2 && !strcmp(v[1], "open")) { // only builds the views; results are in the log
         for (int i = 2; i < c; ++i) {
             HANDLE h = CreateFileA(v[i], GENERIC_READ, 0, 0, OPEN_EXISTING, 0, 0);
